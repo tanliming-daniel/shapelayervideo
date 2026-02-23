@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.py[cod]
+*.so
+*.egg-info/
+
+# Environments / IDE
+.venv/
+venv/
+.conda/
+.vscode/
+.idea/
+
+# Runtime artifacts
+data/*
+!data/horsejump-low/
+!data/horse_zebra/
+data/horsejump-low/*
+!data/horsejump-low/.gitkeep
+data/horse_zebra/*
+!data/horse_zebra/.gitkeep
+tracks/*
+!tracks/.gitkeep
+output/*
+!output/.gitkeep
+artifacts/*
+!artifacts/.gitkeep
+checkpoints/*
+!checkpoints/.gitkeep
+
+# Logs
+*.log
+nohup.out
+
+# Model checkpoints (download separately)
+tools/sam2/checkpoints/*.pt
+co-tracker/checkpoints/*.pth
+
+# Jupyter
+.ipynb_checkpoints/

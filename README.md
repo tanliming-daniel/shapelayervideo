@@ -1,0 +1,93 @@
+# Horsejump Pipeline (Minimal Reproducible Repo)
+
+这个目录只保留了 `horsejump` 所需的最小流水线：
+
+1. 点轨迹生成（`add_vertices_horsejump.py`）
+2. 基于点轨迹的 mesh + ShapeLayer 重建/编辑（`horsejump.py`）
+
+已删除原项目大量无关实验脚本和废弃工具，适合直接上传 GitHub。
+
+## 目录结构
+
+- `add_vertices_horsejump.py`：生成 `vertices_tracks.npy`（点追踪 + 增点）
+- `horsejump.py`：读取 `vertices_tracks.npy` 做重建/编辑
+- `util.py`, `utils/`, `svglib/`：核心函数
+- `tools/sam2/`, `co-tracker/`：仅保留运行必要代码
+- `repro/`：复现辅助脚本（安装、下载权重、检查）
+- `data/horsejump-low/`：输入视频帧（jpg 序列）
+- `data/horse_zebra/`：编辑帧（`*_edit.png`）
+- `tracks/`, `output/`：运行输出
+
+## 0) 准备数据
+
+- 把 horsejump 原视频帧放到 `data/horsejump-low/*.jpg`
+- 把编辑帧放到 `data/horse_zebra/*_edit.png`
+
+## 1) 环境
+
+```bash
+conda env create -f environment.yml -n sam2dam2
+conda activate sam2dam2
+```
+
+安装本地第三方代码包：
+
+```bash
+bash repro/install_local_deps.sh
+```
+
+## 2) 下载模型权重
+
+```bash
+bash repro/download_checkpoints.sh
+```
+
+会下载：
+- `tools/sam2/checkpoints/sam2.1_hiera_large.pt`
+- `co-tracker/checkpoints/baseline_offline.pth`
+
+## 3) Step-1 生成点轨迹
+
+推荐显式给出输出目录（避免默认时间戳目录不方便引用）：
+
+```bash
+python add_vertices_horsejump.py \
+  --video_path ./data/horsejump-low \
+  --output_dir ./tracks/horsejump_low \
+  --sam2_checkpoint ./tools/sam2/checkpoints/sam2.1_hiera_large.pt \
+  --cotracker_checkpoint ./co-tracker/checkpoints/baseline_offline.pth \
+  --prompt_points "300,280;250,300;280,250;300,200;310,220" \
+  --query_frames_layer0 "7,12,21,29" \
+  --query_frames_layer1 "29,22,11"
+```
+
+输出文件：`./tracks/horsejump_low/vertices_tracks.npy`
+
+## 4) Step-2 重建 / 编辑
+
+```bash
+python horsejump.py \
+  --video_path ./data/horsejump-low \
+  --vertices_tracks_path ./tracks/horsejump_low/vertices_tracks.npy \
+  --edit_path ./data/horse_zebra \
+  --edit_frame_indices "0,3,6,9,12,15" \
+  --sam2_checkpoint ./tools/sam2/checkpoints/sam2.1_hiera_large.pt \
+  --prompt_points "400,300;400,200;380,200" \
+  --pos_embed
+```
+
+## 5) 自检
+
+```bash
+python repro/validate_pipeline.py
+```
+
+## 说明
+
+- 请在仓库根目录执行命令。
+- 两个脚本都已移除硬编码绝对路径，支持相对路径复现。
+- 若你要换视频，只需要改：
+  - `--video_path`
+  - `--prompt_points`
+  - `--query_frames_layer0/1`
+  - `--edit_path` 和 `--edit_frame_indices`

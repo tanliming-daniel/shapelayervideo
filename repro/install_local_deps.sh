@@ -3,7 +3,11 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-python -m pip install -e "$ROOT_DIR/tools/sam2"
-python -m pip install -e "$ROOT_DIR/co-tracker"
+if ! command -v uv >/dev/null 2>&1; then
+  echo "uv is not installed. Please install uv first: https://docs.astral.sh/uv/getting-started/installation/"
+  exit 1
+fi
 
-echo "Local packages installed."
+uv sync --project "$ROOT_DIR" "$@"
+
+echo "uv dependencies synced (including editable local packages)."

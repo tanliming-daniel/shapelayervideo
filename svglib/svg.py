@@ -3,12 +3,24 @@ from .geom import *
 from xml.dom import expatbuilder
 import torch
 from typing import List, Union
-import IPython.display as ipd
+
+try:
+    import IPython.display as ipd
+except ImportError:
+    ipd = None
+
 import cairosvg
 from PIL import Image
 import io
 import os
-from moviepy.editor import ImageClip, concatenate_videoclips, ipython_display
+
+try:
+    from moviepy.editor import ImageClip, concatenate_videoclips, ipython_display
+except ImportError:
+    ImageClip = None
+    concatenate_videoclips = None
+    ipython_display = None
+
 import math
 import random
 import networkx as nx
@@ -206,6 +218,8 @@ class SVG:
         # print(svg_str)
         # input('x')
         if do_display:
+            if ipd is None:
+                raise ImportError("IPython is required for SVG display. Install with `pip install ipython`.")
             ipd.display(ipd.SVG(svg_str))
 
         if return_png:
@@ -399,6 +413,9 @@ class SVG:
         return clips
 
     def animate(self, file_path=None, frame_duration=0.1, do_display=True):
+        if ImageClip is None or concatenate_videoclips is None:
+            raise ImportError("moviepy is required for SVG.animate(). Install with `pip install moviepy`.")
+
         clips = self.to_video(lambda img: ImageClip(img).set_duration(frame_duration))
 
         clip = concatenate_videoclips(clips, method="compose", bg_color=(255, 255, 255))
@@ -407,6 +424,8 @@ class SVG:
             clip.write_gif(file_path, fps=24, verbose=False, logger=None)
 
         if do_display:
+            if ipd is None or ipython_display is None:
+                raise ImportError("IPython is required for GIF display. Install with `pip install ipython`.")
             src = clip if file_path is None else file_path
             ipd.display(ipython_display(src, fps=24, rd_kwargs=dict(logger=None), autoplay=1, loop=1))
 

@@ -1,0 +1,40 @@
+[project]
+name = "horsejump-pipeline"
+version = "0.1.0"
+description = "Minimal horsejump pipeline environment"
+readme = "README.md"
+requires-python = ">=3.10,<3.12"
+dependencies = [
+  "bezier>=2023.7.28",
+  "cairosvg>=2.7.1",
+  "cotracker",
+  "hydra-core>=1.3.2",
+  "iopath>=0.1.10",
+  "matplotlib>=3.8",
+  "mediapy>=1.2",
+  "meshio>=5.3",
+  "networkx>=3.2",
+  "numpy>=1.24",
+  "opencv-python>=4.8",
+  "pillow>=10.0",
+  "sam-2",
+  "scikit-learn>=1.4",
+  "scipy>=1.10",
+  "shapely>=2.0",
+  "torch>=2.5.1",
+  "torchvision>=0.20.1",
+  "tqdm>=4.66",
+  "triangle>=20230923",
+]
+
+[project.optional-dependencies]
+video = [
+  "decord>=0.6.0",
+]
+
+[tool.uv]
+package = false
+
+[tool.uv.sources]
+cotracker = { path = "co-tracker", editable = true }
+sam-2 = { path = "tools/sam2", editable = true }

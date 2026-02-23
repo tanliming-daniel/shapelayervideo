@@ -26,15 +26,21 @@
 ## 1) 环境
 
 ```bash
-conda env create -f environment.yml -n sam2dam2
-conda activate sam2dam2
+python -m pip install -U uv
+uv venv --python 3.10
+source .venv/bin/activate
+uv sync
 ```
 
-安装本地第三方代码包：
+如果你的视频输入是 `.mp4`（而不是 `jpg` 帧目录），再额外安装：
 
 ```bash
-bash repro/install_local_deps.sh
+uv sync --extra video
 ```
+
+说明：
+- `uv sync` 会自动把 `tools/sam2` 和 `co-tracker` 作为 editable 本地包安装。
+- 也可以用 `bash repro/install_local_deps.sh`（内部同样走 `uv sync`）。
 
 ## 2) 下载模型权重
 

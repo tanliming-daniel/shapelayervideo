@@ -10,11 +10,13 @@ import numpy as np
 import torch
 import torch.optim as optim
 import torch.nn as nn
+import torch.nn.functional as F
 import mediapy as media
 import matplotlib.pyplot as plt
 import cv2
 import PIL.Image
 import time
+import copy
 from tqdm import tqdm
 from util import to_pixel_samples, make_pixel, Embedding
 from utils.tools import *
@@ -524,8 +526,6 @@ def parse_args():
     parser.add_argument("--vertices_tracks_path", type=str, default="./tracks/vertices_tracks.npy", help="Path to vertices_tracks.npy from add_vertices_horsejump.py")
     
     parser.add_argument("--checkpoint_path", type=str, default=None, help="Path to specific checkpoint to load")
-    parser.add_argument("--edit_path", type=str, default="./data/horse_zebra", help="Directory with edited frames *_edit.png")
-    parser.add_argument("--edit_frame_indices", type=str, default="0,3,6,9,12,15", help="Comma-separated edited frame indices")
     parser.add_argument("--sam2_config", type=str, default="configs/sam2.1/sam2.1_hiera_l.yaml", help="SAM2 config name")
     parser.add_argument("--sam2_checkpoint", type=str, default="./tools/sam2/checkpoints/sam2.1_hiera_large.pt", help="Path to SAM2 checkpoint")
     parser.add_argument("--prompt_points", type=str, default="400,300;400,200;380,200", help="Semicolon-separated x,y positive points on first frame")
@@ -553,6 +553,8 @@ def parse_args():
     parser.add_argument("--deform_lr", type=float, default=0.001, help="Learning rate for deform_network")
     parser.add_argument("--shapelayer_lr", type=float, default=0.001, help="Learning rate for ShapeLayer")
     parser.add_argument("--num_epochs", type=int, default=1000, help="Number of training epochs")
+    parser.add_argument("--background_num_epochs", type=int, default=None, help="Background MSE training epochs; defaults to --num_epochs")
+    parser.add_argument("--mse_fore_epochs", type=int, default=None, help="Foreground MSE warmup epochs; defaults to --num_epochs")
     parser.add_argument("--print_freq", type=int, default=50, help="Print frequency")
     
     # MFN related parameters
@@ -564,8 +566,37 @@ def parse_args():
     parser.add_argument("--vis_freq", type=int, default=500, help="Visualization frequency")
     parser.add_argument("--save_freq", type=int, default=500, help="Checkpoint saving frequency")
     parser.add_argument("--points_per_epoch", type=int, default=100000, help="Number of points to sample per epoch")
-    
+
+    # SDS (Score Distillation Sampling) foreground editing
+    parser.add_argument("--enable_sds_foreground", action="store_true", help="Enable SDS optimization for foreground ShapeLayer")
+    parser.add_argument("--sds_prompt", type=str, default="a jumping zebra", help="Text prompt used for SDS")
+    parser.add_argument("--sds_negative_prompt", type=str, default="blurry, low quality, distorted", help="Negative prompt for SDS")
+    parser.add_argument("--sds_model_name", type=str, default="runwayml/stable-diffusion-v1-5", help="Diffusion model for SDS")
+    parser.add_argument("--sds_num_epochs", type=int, default=500, help="Number of SDS optimization steps")
+    parser.add_argument("--sds_batch_frames", type=int, default=2, help="How many frames to optimize per SDS step")
+    parser.add_argument("--sds_frame_indices", type=str, default="", help="Comma-separated frame indices used in SDS; empty means all frames")
+    parser.add_argument("--sds_render_size", type=int, default=256, help="Render size fed to diffusion VAE")
+    parser.add_argument("--sds_guidance_scale", type=float, default=50.0, help="Classifier-free guidance scale for SDS")
+    parser.add_argument("--sds_timestep_low", type=int, default=50, help="Lower timestep bound for SDS noise sampling")
+    parser.add_argument("--sds_timestep_high", type=int, default=950, help="Upper timestep bound for SDS noise sampling")
+    parser.add_argument("--sds_timesteps", type=int, default=1000, help="Total diffusion timesteps")
+    parser.add_argument("--sds_lr", type=float, default=5e-4, help="Learning rate for SDS foreground optimizer")
+    parser.add_argument("--sds_crop_foreground", action="store_true", help="Crop around foreground mask before resizing for SDS")
+    parser.add_argument("--sds_crop_padding", type=int, default=16, help="Padding (pixels) when foreground crop is enabled")
+    parser.add_argument("--sds_bg_value", type=float, default=1.0, help="Background color for SDS render in [0, 1]")
+    parser.add_argument("--sds_anchor_weight", type=float, default=0.0, help="Weight for keeping outputs close to pre-SDS model")
+    parser.add_argument("--sds_log_freq", type=int, default=20, help="SDS loss logging frequency")
+    parser.add_argument("--sds_use_xformers", action="store_true", help="Enable xformers in diffusion UNet during SDS")
+    parser.add_argument("--sds_del_text_encoders", action="store_true", help="Delete text encoder/tokenizer after prompt embedding")
+
     args = parser.parse_args()
+
+    # Keep backward compatibility with old --num_epochs behavior.
+    if args.background_num_epochs is None:
+        args.background_num_epochs = args.num_epochs
+    if args.mse_fore_epochs is None:
+        args.mse_fore_epochs = args.num_epochs
+
     return args
 
 
@@ -722,84 +753,154 @@ def visualize_points_distribution(sampled_data, epoch, args):
     plt.savefig(os.path.join(vis_dir, 'points_distribution.png'))
     plt.close()
 
-def sample_points_from_edited_frames(edit_frame_data, num_points, device, layer_weights=None):
-    """
-    从编辑过的帧中采样点，支持为不同层设置不同的采样权重
-    
-    Args:
-        edit_frame_data: 编辑后帧的数据列表
-        num_points: 总共要采样的点数
-        device: 设备（如 'cuda' 或 'cpu'）
-        layer_weights: 每个层的采样权重列表，如[0.7, 0.3]表示前景层采样70%的点
-    
-    Returns:
-        sampled_data: 包含采样点的字典
-    """
-    sampled_data = {
-        'rgb_inmask': [],
-        'coord_inmask': [],
-        'pixel_vertices': [],
-        'pixel_vertice_coords': [],
-        'barycentric_coords': [],
-        'frame_indices': []
-    }
+def parse_optional_int_list(values_str):
+    if values_str is None or values_str.strip() == "":
+        return []
+    return parse_int_list(values_str)
 
-    # 如果没有指定layer权重，则平均分配
-    if layer_weights is None:
-        num_layers = len(edit_frame_data[0])  # 每帧数据中的层数
-        layer_weights = [1.0 / num_layers] * num_layers
-    
-    # 标准化权重
-    layer_weights = torch.tensor(layer_weights, device=device)
-    layer_weights = layer_weights / layer_weights.sum()
-    
-    # 计算每层要采样的点数
-    points_per_layer = (num_points * layer_weights).int()
-    points_per_layer[-1] += num_points - points_per_layer.sum()  # 确保总数正确
-    
-    for layer_idx, layer_points in enumerate(points_per_layer):
-        layer_total_points = 0
-        layer_points_per_frame = []
-        
-        # 计算该层在编辑帧中的总点数
-        for frame_data in edit_frame_data:
-            layer_frame_points = frame_data[layer_idx][0].shape[0]
-            layer_total_points += layer_frame_points
-            layer_points_per_frame.append(layer_frame_points)
-        
-        # 对该层的每一个编辑帧采样
-        for frame_idx, frame_data in enumerate(edit_frame_data):
-            layer_data = frame_data[layer_idx]  # 获取当前层的数据
-            n_to_sample = int(layer_points * (layer_points_per_frame[frame_idx] / layer_total_points))
-            
-            if n_to_sample == 0:
-                continue
-                
-            num_points_in_frame = layer_data[0].shape[0]
-            if n_to_sample < num_points_in_frame:
-                indices = torch.randperm(num_points_in_frame, device=device)[:n_to_sample]
-            else:
-                indices = torch.arange(num_points_in_frame, device=device)
-            
-            # 添加采样的点
-            sampled_data['rgb_inmask'].append(layer_data[0][indices])
-            sampled_data['coord_inmask'].append(layer_data[1][indices])
-            sampled_data['pixel_vertices'].append(layer_data[2][indices])
-            sampled_data['pixel_vertice_coords'].append(layer_data[3][indices])
-            sampled_data['barycentric_coords'].append(layer_data[4][indices])
-            # 使用原始帧的索引，这样时间编码会和原始视频对齐
-            original_frame_idx = edit_frame_index[frame_idx]
-            sampled_data['frame_indices'].append(torch.full((indices.shape[0],), original_frame_idx, device=device))
-    
-    # 合并所有采样的点
-    for key in sampled_data:
-        if len(sampled_data[key]) > 0:  # 只在有数据时进行合并
-            sampled_data[key] = torch.cat(sampled_data[key], dim=0)
-        else:
-            print(f"Warning: No points sampled for {key}")
-            sampled_data[key] = torch.tensor([], device=device)
-    
-    return sampled_data
+
+def build_sds_frame_pool(args, num_frames):
+    frame_pool = parse_optional_int_list(args.sds_frame_indices)
+    if not frame_pool:
+        frame_pool = list(range(num_frames))
+    frame_pool = sorted({idx for idx in frame_pool if 0 <= idx < num_frames})
+    if not frame_pool:
+        raise ValueError("No valid frame indices for SDS. Check --sds_frame_indices.")
+    return frame_pool
+
+
+def _crop_with_mask(image_bchw, mask_b1hw, padding):
+    coords = torch.nonzero(mask_b1hw[0, 0] > 0.5, as_tuple=False)
+    if coords.numel() == 0:
+        return image_bchw, mask_b1hw
+
+    y_min = int(max(coords[:, 0].min().item() - padding, 0))
+    y_max = int(min(coords[:, 0].max().item() + padding + 1, image_bchw.shape[-2]))
+    x_min = int(max(coords[:, 1].min().item() - padding, 0))
+    x_max = int(min(coords[:, 1].max().item() + padding + 1, image_bchw.shape[-1]))
+
+    return image_bchw[:, :, y_min:y_max, x_min:x_max], mask_b1hw[:, :, y_min:y_max, x_min:x_max]
+
+
+def render_foreground_batch_for_sds(frame_indices, all_frame_data, shapelayer_net_fore, args):
+    render_list = []
+    total_frames = max(len(all_frame_data) - 1, 1)
+
+    for frame_idx in frame_indices:
+        frame_data = all_frame_data[frame_idx]
+        fore_data = frame_data[1]
+        num_fore_pixels = fore_data[2].shape[0]
+
+        frame_feat = None
+        if args.time_embed:
+            frame_value = frame_idx / total_frames
+            frame_feat = torch.full((num_fore_pixels, 1), frame_value, device=args.device)
+
+        fore_colors_pred = shapelayer_net_fore(
+            fore_data[2],
+            fore_data[3],
+            fore_data[1],
+            fore_data[4],
+            frame_idx=frame_feat,
+        )
+
+        fore_mask_np = fore_data[6]
+        fore_mask = torch.from_numpy((fore_mask_np == 0).astype(np.float32)).to(args.device)
+
+        composed = torch.full((args.img_h * args.img_w, 3), float(args.sds_bg_value), device=args.device)
+        composed[fore_mask.reshape(-1) > 0.5] = fore_colors_pred
+        composed = composed.reshape(args.img_h, args.img_w, 3).permute(2, 0, 1).unsqueeze(0)
+
+        mask_b1hw = fore_mask.unsqueeze(0).unsqueeze(0)
+        if args.sds_crop_foreground:
+            composed, mask_b1hw = _crop_with_mask(composed, mask_b1hw, args.sds_crop_padding)
+
+        composed = composed * mask_b1hw + (1.0 - mask_b1hw) * float(args.sds_bg_value)
+        if composed.shape[-1] != args.sds_render_size or composed.shape[-2] != args.sds_render_size:
+            composed = F.interpolate(
+                composed,
+                size=(args.sds_render_size, args.sds_render_size),
+                mode="bilinear",
+                align_corners=False,
+            )
+
+        render_list.append(composed.squeeze(0).clamp(0.0, 1.0))
+
+    return torch.stack(render_list, dim=0)
+
+
+def run_foreground_sds_refinement(shapelayer_net_fore, all_frame_data, args):
+    if not args.enable_sds_foreground:
+        return
+    if args.sds_num_epochs <= 0:
+        return
+
+    if args.device.type != "cuda":
+        raise RuntimeError("SDS refinement currently requires CUDA.")
+
+    from losses import SDSConfig, SDSImageLoss
+
+    sds_cfg = SDSConfig(
+        model_name=args.sds_model_name,
+        caption=args.sds_prompt,
+        negative_prompt=args.sds_negative_prompt,
+        timesteps=args.sds_timesteps,
+        guidance_scale=args.sds_guidance_scale,
+        sds_timestep_low=args.sds_timestep_low,
+        sds_timestep_high=args.sds_timestep_high,
+        use_xformers=args.sds_use_xformers,
+        del_text_encoders=args.sds_del_text_encoders,
+    )
+
+    sds_loss = SDSImageLoss(sds_cfg, args.device)
+    sds_optimizer = optim.Adam(shapelayer_net_fore.parameters(), lr=args.sds_lr)
+    frame_pool = build_sds_frame_pool(args, len(all_frame_data))
+    log_interval = max(args.sds_log_freq, 1)
+
+    anchor_model = None
+    if args.sds_anchor_weight > 0:
+        anchor_model = copy.deepcopy(shapelayer_net_fore).to(args.device)
+        anchor_model.eval()
+        for param in anchor_model.parameters():
+            param.requires_grad_(False)
+
+    print(
+        f"Start SDS refinement: steps={args.sds_num_epochs}, prompt={args.sds_prompt}, "
+        f"frames={len(frame_pool)}"
+    )
+
+    for step in tqdm.tqdm(range(args.sds_num_epochs)):
+        shapelayer_net_fore.train()
+        sds_optimizer.zero_grad()
+
+        batch_size = max(1, args.sds_batch_frames)
+        replace = len(frame_pool) < batch_size
+        batch_indices = np.random.choice(frame_pool, size=batch_size, replace=replace).tolist()
+
+        x_sds = render_foreground_batch_for_sds(batch_indices, all_frame_data, shapelayer_net_fore, args)
+        loss_sds = sds_loss(x_sds)
+        total_loss = loss_sds
+
+        anchor_loss = torch.tensor(0.0, device=args.device)
+        if anchor_model is not None:
+            with torch.no_grad():
+                x_anchor = render_foreground_batch_for_sds(batch_indices, all_frame_data, anchor_model, args)
+            anchor_loss = F.mse_loss(x_sds, x_anchor)
+            total_loss = total_loss + args.sds_anchor_weight * anchor_loss
+
+        if not torch.isfinite(total_loss):
+            print(f"Warning: Invalid SDS loss at step {step}, skipping.")
+            continue
+
+        total_loss.backward()
+        torch.nn.utils.clip_grad_norm_(shapelayer_net_fore.parameters(), max_norm=1.0)
+        sds_optimizer.step()
+
+        if step % log_interval == 0 or step == args.sds_num_epochs - 1:
+            print(
+                f"SDS Refinement - Step {step}, total: {total_loss.item():.6f}, "
+                f"sds: {loss_sds.item():.6f}, anchor: {anchor_loss.item():.6f}"
+            )
 
 
 if __name__ == '__main__':
@@ -840,33 +941,6 @@ if __name__ == '__main__':
         img_np = np.array(img)
         gt_frames.append(img_np)
     gt_frames = np.stack(gt_frames, axis=0)
-    edit_frame_index = parse_int_list(args.edit_frame_indices)
-    edit_path = args.edit_path
-    # 获取所有编辑帧文件并排序（文件名中的编号可能不是连续的）
-    all_edit_frame_files = sorted(
-        glob.glob(os.path.join(edit_path, "*_edit.png")),
-        key=lambda x: int(os.path.basename(x).split('_')[0])
-    )
-    # 提取所有编辑帧文件的编号
-    all_edit_frame_indices = [
-        int(os.path.basename(f).split('_')[0]) for f in all_edit_frame_files
-    ]
-    print("All edit frame indices:", all_edit_frame_indices)
-    # 按照edit_frame_index顺序挑选对应编号的文件
-    edit_frame_files = []
-    for idx in edit_frame_index:
-        if idx in all_edit_frame_indices:
-            file_idx = all_edit_frame_indices.index(idx)
-            edit_frame_files.append(all_edit_frame_files[file_idx])
-        else:
-            print(f"Warning: No edit frame file found for index {idx}")
-    edit_frames = []
-    for img_path in edit_frame_files:
-        img = PIL.Image.open(img_path).convert("RGB")
-        img = img.resize((args.img_w, args.img_h), PIL.Image.BILINEAR)
-        img_np = np.array(img)
-        edit_frames.append(img_np)
-    edit_frames = np.stack(edit_frames, axis=0)
     # Load SAM2 predictor and get video segments
     from tools.sam2.sam2.build_sam import build_sam2_video_predictor
     predictor = build_sam2_video_predictor(
@@ -960,7 +1034,7 @@ if __name__ == '__main__':
             D=8,
             W=256,
             feat_embed=True,
-            time_embed=False,
+            time_embed=args.time_embed,
             pos_embed=True,
             pos_freq=8,
             time_freq=4,
@@ -975,7 +1049,7 @@ if __name__ == '__main__':
             D=8,
             W=256,
             feat_embed=True,
-            time_embed=False,
+            time_embed=args.time_embed,
             pos_embed=True,
             pos_freq=8,
             time_freq =4,
@@ -988,7 +1062,6 @@ if __name__ == '__main__':
     # Pre-process all frames for training
     print("Pre-processing all frames...")
     all_frame_data = []
-    edit_frame_data = []
     for frame_idx in tqdm.tqdm(range(num_frames)):
         frame_deformed_vertices_list = [vertices_tracks[frame_idx,:,:] for vertices_tracks in vertices_tracks_list]
         frame_data = process_single_frame(
@@ -1004,22 +1077,6 @@ if __name__ == '__main__':
         all_frame_data.append(frame_data)
         torch.cuda.empty_cache()
         
-    for i,frame_idx in enumerate(edit_frame_index):
-        frame_deformed_vertices_list = [vertices_tracks[frame_idx,:,:] for vertices_tracks in vertices_tracks_list]
-        # 归一化frame_deformed_vertices_list到全局坐标系
-        frame_deformed_vertices_list = [v.clone() for v in frame_deformed_vertices_list]
-        frame_data = process_single_frame(
-            frame_idx,
-            frame_deformed_vertices_list,
-            device,
-            video_segments[frame_idx],
-            edit_frames[i],
-            args,
-            visible_list=visible_list
-        )
-        edit_frame_data.append(frame_data)
-    #     torch.cuda.empty_cache()
-
     for frame_idx in range(num_frames):
         frame_data = all_frame_data[frame_idx]
         current_frame_vertices= [vertices_tracks[frame_idx,:,:] for vertices_tracks in vertices_tracks_list]
@@ -1037,7 +1094,8 @@ if __name__ == '__main__':
     points_per_epoch = args.points_per_epoch  # 每轮采样的点数
 
     
-    for epoch in tqdm.tqdm(range(args.num_epochs)):
+    print(f"开始背景层 MSE 训练（{args.background_num_epochs} epochs）...")
+    for epoch in tqdm.tqdm(range(args.background_num_epochs)):
         torch.set_grad_enabled(True)
         epoch_loss = 0  # 仅用于记录，不参与计算
         sampled_data = sample_points_from_all_frames(all_frame_data, points_per_epoch, device,layer_weights=[1,0])
@@ -1064,9 +1122,8 @@ if __name__ == '__main__':
             loss = compute_loss(pixel_colors_pred, sampled_data['rgb_inmask'])
             
             if not (torch.isnan(loss) or torch.isinf(loss)):
-                # 梯度裁剪并反向传播
-                torch.nn.utils.clip_grad_norm_(shapelayer_net_back.parameters(), max_norm=1.0)
                 loss.backward()
+                torch.nn.utils.clip_grad_norm_(shapelayer_net_back.parameters(), max_norm=1.0)
                 shapelayer_optimizer_back.step()
                 
                 epoch_loss = loss.item()
@@ -1111,10 +1168,9 @@ if __name__ == '__main__':
 
         # 更新学习率
         scheduler_back.step()
-        scheduler_fore.step()
 
-    print("开始前景层训练...")
-    for epoch in tqdm.tqdm(range(args.num_epochs)):
+    print(f"开始前景层 MSE 预热训练（{args.mse_fore_epochs} epochs）...")
+    for epoch in tqdm.tqdm(range(args.mse_fore_epochs)):
         torch.set_grad_enabled(True)
         epoch_loss = 0  # 仅用于记录，不参与计算
         sampled_data = sample_points_from_all_frames(all_frame_data, points_per_epoch, device,layer_weights=[0,1])
@@ -1141,9 +1197,8 @@ if __name__ == '__main__':
             loss = compute_loss(pixel_colors_pred, sampled_data['rgb_inmask'])
             
             if not (torch.isnan(loss) or torch.isinf(loss)):
-                # 梯度裁剪并反向传播
-                torch.nn.utils.clip_grad_norm_(shapelayer_net_fore.parameters(), max_norm=1.0)
                 loss.backward()
+                torch.nn.utils.clip_grad_norm_(shapelayer_net_fore.parameters(), max_norm=1.0)
                 shapelayer_optimizer_fore.step()
                 
                 epoch_loss = loss.item()
@@ -1180,71 +1235,16 @@ if __name__ == '__main__':
                     
                     torch.cuda.empty_cache()
         
-        scheduler_back.step()
         scheduler_fore.step()
 
-    print("Phase 2: Training edited frames...")
-    for epoch in tqdm.tqdm(range(1000)):
-        torch.set_grad_enabled(True)
-        epoch_loss = 0  # 仅用于记录，不参与计算
-        # 采样来自多个帧的点
-        sampled_data = sample_points_from_edited_frames(edit_frame_data, points_per_epoch, device,layer_weights=[0,1])
-
-                # 前向传播和反向传播
-        shapelayer_optimizer_fore.zero_grad()
-            
-        
-        frame = sampled_data['frame_indices'][:, None].float() / (len(all_frame_data) - 1)
-                  
-        # 使用采样的点进行前向传播
-        pixel_colors_pred = shapelayer_net_fore(
-            sampled_data['pixel_vertices'],
-            sampled_data['pixel_vertice_coords'],
-            sampled_data['coord_inmask'],
-            sampled_data['barycentric_coords'],
-            frame_idx=frame
+    run_foreground_sds_refinement(shapelayer_net_fore, all_frame_data, args)
+    if args.enable_sds_foreground:
+        save_checkpoints(
+            shapelayer_net_fore,
+            args.mse_fore_epochs + args.sds_num_epochs,
+            args,
+            model_type='foreground_sds'
         )
-        
-        # 计算损失
-        if not (torch.isnan(pixel_colors_pred).any() or torch.isinf(pixel_colors_pred).any()):
-            loss = compute_loss(pixel_colors_pred, sampled_data['rgb_inmask'])
-            
-            if not (torch.isnan(loss) or torch.isinf(loss)):
-                # 梯度裁剪并反向传播
-                torch.nn.utils.clip_grad_norm_(shapelayer_net_fore.parameters(), max_norm=1.0)
-                loss.backward()
-                shapelayer_optimizer_fore.step()
-                
-                epoch_loss = loss.item()
-
-            else:
-                print(f"Warning: Invalid loss detected in epoch {epoch}")
-        else:
-            print(f"Warning: Invalid predictions detected in epoch {epoch}")
-        
-    
-        del pixel_colors_pred, sampled_data
-        if 'loss' in locals():
-            del loss
-            
-        epoch_psnr = 10 * math.log10(1 / epoch_loss)
-        # 打印每轮的平均loss
-        if epoch % args.print_freq == 0:
-            print(f"Phase 2 - Epoch {epoch}, Loss: {epoch_loss:.6f}")
-            print(f"Phase 2 - Epoch {epoch}, PSNR: {epoch_psnr:.2f} dB")
-
-
-        # 可视化完整帧结果
-        if epoch % args.vis_freq == 0:
-            with torch.no_grad():
-                for frame_idx in [0, 8]:  # 只对部分帧进行可视化
-                    frame_data = all_frame_data[frame_idx]
-                    current_frame_vertices = [vertices_tracks[frame_idx,:,:] for vertices_tracks in vertices_tracks_list]
-                    
-                    visualize_results(frame_data, frame_idx, 1,epoch, args, shapelayer_net_fore)
-                    
-                    torch.cuda.empty_cache()
-   
 
     print("Generating final visualization video...")
     final_frames_dir = os.path.join(args.output_dir, 'final_frames')

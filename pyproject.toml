@@ -31,6 +31,11 @@ dependencies = [
 video = [
   "decord>=0.6.0",
 ]
+sds = [
+  "accelerate>=0.27",
+  "diffusers>=0.27",
+  "transformers>=4.38",
+]
 
 [tool.uv]
 package = false

@@ -15,13 +15,11 @@
 - `tools/sam2/`, `co-tracker/`：仅保留运行必要代码
 - `repro/`：复现辅助脚本（安装、下载权重、检查）
 - `data/horsejump-low/`：输入视频帧（jpg 序列）
-- `data/horse_zebra/`：编辑帧（`*_edit.png`）
 - `tracks/`, `output/`：运行输出
 
 ## 0) 准备数据
 
 - 把 horsejump 原视频帧放到 `data/horsejump-low/*.jpg`
-- 把编辑帧放到 `data/horse_zebra/*_edit.png`
 
 ## 1) 环境
 
@@ -36,6 +34,12 @@ uv sync
 
 ```bash
 uv sync --extra video
+```
+
+如果要启用前景 SDS 精修，再额外安装：
+
+```bash
+uv sync --extra sds
 ```
 
 说明：
@@ -69,18 +73,44 @@ python add_vertices_horsejump.py \
 
 输出文件：`./tracks/horsejump_low/vertices_tracks.npy`
 
-## 4) Step-2 重建 / 编辑
+## 4) Step-2 重建 / 前景优化（MSE预热 + SDS精修）
 
 ```bash
 python horsejump.py \
   --video_path ./data/horsejump-low \
   --vertices_tracks_path ./tracks/horsejump_low/vertices_tracks.npy \
-  --edit_path ./data/horse_zebra \
-  --edit_frame_indices "0,3,6,9,12,15" \
   --sam2_checkpoint ./tools/sam2/checkpoints/sam2.1_hiera_large.pt \
   --prompt_points "400,300;400,200;380,200" \
+  --background_num_epochs 1000 \
+  --mse_fore_epochs 600 \
   --pos_embed
 ```
+
+启用前景 SDS 精修（horse -> zebra）示例：
+
+```bash
+python horsejump.py \
+  --video_path ./data/horsejump-low \
+  --vertices_tracks_path ./tracks/horsejump_low/vertices_tracks.npy \
+  --sam2_checkpoint ./tools/sam2/checkpoints/sam2.1_hiera_large.pt \
+  --prompt_points "400,300;400,200;380,200" \
+  --pos_embed \
+  --time_embed \
+  --background_num_epochs 1000 \
+  --mse_fore_epochs 600 \
+  --enable_sds_foreground \
+  --sds_prompt "a jumping zebra" \
+  --sds_negative_prompt "blurry, low quality, distorted" \
+  --sds_num_epochs 400 \
+  --sds_batch_frames 2 \
+  --sds_frame_indices "0,3,6,9,12,15" \
+  --sds_lr 5e-4 \
+  --sds_crop_foreground
+```
+
+说明：
+- `--background_num_epochs` 和 `--mse_fore_epochs` 可独立控制两个 MSE 阶段。
+- 若不显式传这两个参数，会回退到 `--num_epochs`（兼容旧命令）。
 
 ## 5) 自检
 
@@ -96,4 +126,3 @@ python repro/validate_pipeline.py
   - `--video_path`
   - `--prompt_points`
   - `--query_frames_layer0/1`
-  - `--edit_path` 和 `--edit_frame_indices`
